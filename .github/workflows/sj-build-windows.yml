@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       app_name:
-        description: "Display name inside the app"
+        description: "App name (letters, numbers, hyphens, underscores ONLY - no spaces)"
         required: true
-        default: "SJ Meditek Support"
+        default: "SJ-Meditek-Support"
       exe_filename:
         description: "Output portable exe filename (no spaces)"
         required: true
@@ -62,6 +62,9 @@ jobs:
 
           if ([string]::IsNullOrWhiteSpace($env:SJ_SERVER)) {
             $env:SJ_SERVER = "remote.sjmeditek.com"
+          }
+          if ($env:SJ_APP_NAME -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$') {
+            throw "app_name '$($env:SJ_APP_NAME)' is invalid! RustDesk installer only allows letters, numbers, hyphens (-), and underscores (_). No spaces!"
           }
           if ([string]::IsNullOrWhiteSpace($env:SJ_PUB_KEY)) {
             throw "Missing GitHub Secret: RS_PUB_KEY. Add it in Settings -> Secrets and variables -> Actions."
