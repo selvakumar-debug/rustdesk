@@ -112,9 +112,35 @@ jobs:
             $rc = $rc.Replace('"Purslane Tech Pte. Ltd."', '"SJ Meditek"')
             $rc = $rc.Replace('"RustDesk Remote Desktop"', '"SJ Meditek Remote Support"')
             $rc = $rc.Replace('"ProductName", "RustDesk"', "`"ProductName`", `"$($env:SJ_APP_NAME)`"")
-            $rc = $rc.Replace('Copyright Â© 2026 Purslane Tech Pte. Ltd. All rights reserved.', 'Copyright Â© 2026 SJ Meditek. All rights reserved.')
+            $rc = $rc.Replace('Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved.', 'Copyright © 2026 SJ Meditek. All rights reserved.')
             [System.IO.File]::WriteAllText((Resolve-Path $rcPath), $rc, [System.Text.UTF8Encoding]::new($false))
           }
+
+          # 4. Fix portable installer rename bug in src/platform/windows.rs
+          #    Always rename rustdesk.exe -> {app_name}.exe regardless of downloaded portable EXE filename.
+          $winPath = "src/platform/windows.rs"
+          if (-not (Test-Path $winPath)) { throw "$winPath not found!" }
+          $win = [System.IO.File]::ReadAllText((Resolve-Path $winPath))
+          $winPattern = '(?s)pub fn rename_exe_cmd\(src_exe: &str, path: &str\) -> ResultType<String> \{.*?\n\}'
+          if ($win -notmatch $winPattern) { throw "rename_exe_cmd function not found in $winPath" }
+          $newFn = @(
+            'pub fn rename_exe_cmd(src_exe: &str, path: &str) -> ResultType<String> {'
+            '    let src_exe_filename = PathBuf::from(src_exe)'
+            '        .file_name()'
+            '        .ok_or(anyhow!("Can''t get file name of {src_exe}"))?'
+            '        .to_string_lossy()'
+            '        .to_string();'
+            '    let app_name = crate::get_app_name();'
+            '    Ok(format!('
+            '        "'
+            '        if exist \"{path}\\rustdesk.exe\" move /Y \"{path}\\rustdesk.exe\" \"{path}\\{app_name}.exe\"'
+            '        if /I not \"{src_exe_filename}\"==\"{app_name}.exe\" if exist \"{path}\\{src_exe_filename}\" move /Y \"{path}\\{src_exe_filename}\" \"{path}\\{app_name}.exe\"'
+            '        ",'
+            '    ))'
+            '}'
+          ) -join "`n"
+          $win = [regex]::Replace($win, $winPattern, $newFn, 1)
+          [System.IO.File]::WriteAllText((Resolve-Path $winPath), $win, [System.Text.UTF8Encoding]::new($false))
 
           Write-Host "Branding applied: $($env:SJ_APP_NAME) -> $($env:SJ_SERVER)"
 
