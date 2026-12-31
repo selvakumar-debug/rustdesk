@@ -116,11 +116,31 @@ jobs:
             [System.IO.File]::WriteAllText((Resolve-Path $rcPath), $rc, [System.Text.UTF8Encoding]::new($false))
           }
 
-          # 4. Fix portable installer rename bug in src/platform/windows.rs
-          #    Always rename rustdesk.exe -> {app_name}.exe regardless of downloaded portable EXE filename.
+          # 4. Fix portable installer bug in src/platform/windows.rs
+          #    install_me() calls copy_exe_cmd() (NOT rename_exe_cmd()), which copies rustdesk.exe without creating {app_name}.exe!
+          #    Patch BOTH copy_exe_cmd() (for fresh installs) and rename_exe_cmd() (for updates).
           $winPath = "src/platform/windows.rs"
           if (-not (Test-Path $winPath)) { throw "$winPath not found!" }
           $win = [System.IO.File]::ReadAllText((Resolve-Path $winPath))
+
+          $copyPattern = '(?s)pub fn copy_exe_cmd\(src_exe: &str, exe: &str, path: &str\) -> ResultType<String> \{.*?\n\}'
+          if ($win -notmatch $copyPattern) { throw "copy_exe_cmd function not found in $winPath" }
+          $newCopyFn = @(
+            'pub fn copy_exe_cmd(src_exe: &str, exe: &str, path: &str) -> ResultType<String> {'
+            '    let main_exe = copy_raw_cmd(src_exe, exe, path)?;'
+            '    Ok(format!('
+            '        "'
+            '        {main_exe}'
+            '        if exist \"{path}\\rustdesk.exe\" copy /Y \"{path}\\rustdesk.exe\" \"{exe}\"'
+            '        copy /Y \"{ORIGIN_PROCESS_EXE}\" \"{path}\\{broker_exe}\"'
+            '        ",'
+            '        ORIGIN_PROCESS_EXE = win_topmost_window::ORIGIN_PROCESS_EXE,'
+            '        broker_exe = win_topmost_window::INJECTED_PROCESS_EXE,'
+            '    ))'
+            '}'
+          ) -join "`n"
+          $win = [regex]::Replace($win, $copyPattern, $newCopyFn, 1)
+
           $winPattern = '(?s)pub fn rename_exe_cmd\(src_exe: &str, path: &str\) -> ResultType<String> \{.*?\n\}'
           if ($win -notmatch $winPattern) { throw "rename_exe_cmd function not found in $winPath" }
           $newFn = @(
@@ -133,7 +153,7 @@ jobs:
             '    let app_name = crate::get_app_name();'
             '    Ok(format!('
             '        "'
-            '        if exist \"{path}\\rustdesk.exe\" move /Y \"{path}\\rustdesk.exe\" \"{path}\\{app_name}.exe\"'
+            '        if exist \"{path}\\rustdesk.exe\" copy /Y \"{path}\\rustdesk.exe\" \"{path}\\{app_name}.exe\"'
             '        if /I not \"{src_exe_filename}\"==\"{app_name}.exe\" if exist \"{path}\\{src_exe_filename}\" move /Y \"{path}\\{src_exe_filename}\" \"{path}\\{app_name}.exe\"'
             '        ",'
             '    ))'
