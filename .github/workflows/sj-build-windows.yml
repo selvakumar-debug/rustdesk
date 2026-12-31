@@ -1,0 +1,261 @@
+name: Build SJ Meditek Support (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "Display name inside the app"
+        required: true
+        default: "SJ Meditek Support"
+      exe_filename:
+        description: "Output portable exe filename (no spaces)"
+        required: true
+        default: "SJMeditekSupport.exe"
+
+env:
+  SCITER_RUST_VERSION: "1.75"
+  RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VERSION: "1.5.5"
+
+permissions:
+  contents: read
+
+jobs:
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: true
+
+  build-topmostwindow:
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+
+  build-sj-windows-x64:
+    name: SJ Meditek Support (Windows x64)
+    needs: [generate-bridge, build-topmostwindow]
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout source code with submodules
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Apply SJ Meditek Support branding and server config
+        shell: pwsh
+        env:
+          SJ_APP_NAME: ${{ inputs.app_name }}
+          SJ_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+          SJ_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:SJ_SERVER)) {
+            $env:SJ_SERVER = "remote.sjmeditek.com"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SJ_PUB_KEY)) {
+            throw "Missing GitHub Secret: RS_PUB_KEY. Add it in Settings -> Secrets and variables -> Actions."
+          }
+
+          # 1. Replace icons from sj-branding/
+          if (Test-Path "sj-branding/icon.ico") {
+            Copy-Item -Force "sj-branding/icon.ico" "flutter/windows/runner/resources/app_icon.ico"
+            Copy-Item -Force "sj-branding/icon.ico" "res/icon.ico"
+            Copy-Item -Force "sj-branding/icon.ico" "res/tray-icon.ico"
+          } else {
+            throw "sj-branding/icon.ico not found! Upload the sj-branding folder first."
+          }
+          foreach ($png in @("32x32.png", "64x64.png", "128x128.png", "128x128@2x.png", "icon.png")) {
+            if (Test-Path "sj-branding/$png") {
+              Copy-Item -Force "sj-branding/$png" "res/$png"
+            }
+          }
+
+          # 2. Patch APP_NAME, RENDEZVOUS_SERVERS, and RS_PUB_KEY in libs/hbb_common/src/config.rs
+          $cfgPath = "libs/hbb_common/src/config.rs"
+          if (-not (Test-Path $cfgPath)) {
+            throw "$cfgPath not found! Check submodules checkout."
+          }
+          $cfg = [System.IO.File]::ReadAllText((Resolve-Path $cfgPath))
+
+          $oldApp = 'RwLock::new("RustDesk".to_owned())'
+          if (-not $cfg.Contains($oldApp)) { throw "APP_NAME line not found in $cfgPath" }
+          $cfg = $cfg.Replace($oldApp, "RwLock::new(`"$($env:SJ_APP_NAME)`".to_owned())")
+
+          $oldSrv = 'pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];'
+          if (-not $cfg.Contains($oldSrv)) { throw "RENDEZVOUS_SERVERS line not found in $cfgPath" }
+          $cfg = $cfg.Replace($oldSrv, "pub const RENDEZVOUS_SERVERS: &[&str] = &[`"$($env:SJ_SERVER)`"];")
+
+          $keyPattern = 'pub const RS_PUB_KEY: &str = "[^"]+";'
+          if ($cfg -notmatch $keyPattern) { throw "RS_PUB_KEY line not found in $cfgPath" }
+          $cfg = [regex]::Replace($cfg, $keyPattern, "pub const RS_PUB_KEY: &str = `"$($env:SJ_PUB_KEY)`";")
+
+          [System.IO.File]::WriteAllText((Resolve-Path $cfgPath), $cfg, [System.Text.UTF8Encoding]::new($false))
+
+          # 3. Patch Windows EXE metadata in Runner.rc
+          $rcPath = "flutter/windows/runner/Runner.rc"
+          if (Test-Path $rcPath) {
+            $rc = [System.IO.File]::ReadAllText((Resolve-Path $rcPath))
+            $rc = $rc.Replace('"Purslane Tech Pte. Ltd."', '"SJ Meditek"')
+            $rc = $rc.Replace('"RustDesk Remote Desktop"', '"SJ Meditek Remote Support"')
+            $rc = $rc.Replace('"ProductName", "RustDesk"', "`"ProductName`", `"$($env:SJ_APP_NAME)`"")
+            $rc = $rc.Replace('Copyright Â© 2026 Purslane Tech Pte. Ltd. All rights reserved.', 'Copyright Â© 2026 SJ Meditek. All rights reserved.')
+            [System.IO.File]::WriteAllText((Resolve-Path $rcPath), $rc, [System.Text.UTF8Encoding]::new($false))
+          }
+
+          Write-Host "Branding applied: $($env:SJ_APP_NAME) -> $($env:SJ_SERVER)"
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Ensure unzip is available for Flutter
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            choco install unzip --yes --no-progress
+            echo "C:/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      - name: Replace engine with RustDesk custom Flutter engine
+        shell: pwsh
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') {
+            throw 'windows-x64-release.zip: SHA-256 mismatch'
+          }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          Move-Item -Force windows-x64-release/* "C:/hostedtoolcache/windows/flutter/stable-$($env:FLUTTER_VERSION)-x64/bin/cache/artifacts/engine/windows-x64-release/"
+
+      - name: Patch Flutter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: x86_64-pc-windows-msvc
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        shell: bash
+        run: |
+          if ! $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              cat "$_1"
+            done
+            exit 1
+          fi
+
+      - name: Save vcpkg binary cache
+        if: always()
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: x86_64-pc-windows-msvc
+
+      - name: Build Windows portable bundle
+        shell: pwsh
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          Move-Item ./flutter/build/windows/x64/runner/Release ./rustdesk
+
+          # Virtual display driver
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') {
+            throw 'usbmmidd_v2.zip: SHA-256 mismatch'
+          }
+          Expand-Archive usbmmidd_v2.zip -DestinationPath .
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
+          Move-Item -Force .\usbmmidd_v2 ./rustdesk
+
+          # Printer driver
+          $baseUrl = 'https://github.com/rustdesk/hbb_common/releases/download/driver'
+          Invoke-WebRequest -Uri "$baseUrl/rustdesk_printer_driver_v4-1.4.zip" -OutFile rustdesk_printer_driver_v4-1.4.zip
+          Invoke-WebRequest -Uri "$baseUrl/printer_driver_adapter.zip" -OutFile printer_driver_adapter.zip
+          if ((Get-FileHash rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256).Hash -ne 'c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5') {
+            throw 'rustdesk_printer_driver_v4-1.4.zip: SHA-256 mismatch'
+          }
+          if ((Get-FileHash printer_driver_adapter.zip -Algorithm SHA256).Hash -ne 'e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781') {
+            throw 'printer_driver_adapter.zip: SHA-256 mismatch'
+          }
+          Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .
+          New-Item -ItemType Directory -Force ./rustdesk/drivers | Out-Null
+          Move-Item -Force ".\rustdesk_printer_driver_v4-1.4" ./rustdesk/drivers/RustDeskPrinterDriver
+          Expand-Archive printer_driver_adapter.zip -DestinationPath .
+          Move-Item -Force ".\printer_driver_adapter.dll" ./rustdesk/printer_driver_adapter.dll
+
+      - name: Download RustDeskTempTopMostWindow artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: topmostwindow-artifacts-x64
+          path: ./rustdesk
+
+      - name: Pack single-file portable EXE
+        shell: bash
+        run: |
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install --only-binary=:all: --require-hashes -r ../../.github/requirements/portable-pack.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          popd
+          mkdir -p ./dist
+          mv ./target/release/rustdesk-portable-packer.exe "./dist/${{ inputs.exe_filename }}"
+
+      - name: Upload SJMeditekSupport.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SJMeditekSupport-Windows-x64
+          path: ./dist/${{ inputs.exe_filename }}
+          if-no-files-found: error
