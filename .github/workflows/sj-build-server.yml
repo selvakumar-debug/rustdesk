@@ -1,0 +1,192 @@
+name: Build SJ Meditek Server (hbbs + hbbr Linux x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_ref:
+        description: "rustdesk-server tag/version to build"
+        required: true
+        default: "1.1.16"
+
+permissions:
+  contents: read
+
+jobs:
+  build-sj-server-linux-x64:
+    name: SJ Meditek Server (hbbs + hbbr)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout rustdesk-server with submodules
+        uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk-server
+          ref: ${{ inputs.server_ref }}
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Apply Option 2 SJ_PROTO_KEY protocol lock
+        shell: bash
+        env:
+          SJ_PROTO_KEY: ${{ secrets.SJ_PROTO_KEY }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, pathlib
+
+          key = os.environ.get("SJ_PROTO_KEY", "").strip()
+          if not re.fullmatch(r"[0-9a-fA-F]{16}", key):
+              raise SystemExit("Missing or invalid GitHub Secret: SJ_PROTO_KEY (must be exactly 16 hex chars).")
+
+          tag_bytes = ", ".join(f"0x{key[i:i+2].lower()}" for i in range(0, 16, 2))
+          tag_const = f"const SJ_PROTO_TAG: [u8; 8] = [{tag_bytes}];"
+
+          def replace_exact(text, old, new, label):
+              if old not in text:
+                  raise SystemExit(f"Exact pattern missing [{label}]")
+              return text.replace(old, new, 1)
+
+          def replace_rx1(text, pat, repl, label):
+              m = re.search(pat, text, flags=re.S)
+              if not m:
+                  raise SystemExit(f"Regex pattern missing [{label}]")
+              return text[:m.start()] + repl + text[m.end():]
+
+          # 1. Patch libs/hbb_common/src/bytes_codec.rs (TCP 21115/21116/21117/21118)
+          bc_path = pathlib.Path("libs/hbb_common/src/bytes_codec.rs")
+          bc = bc_path.read_text(encoding="utf-8")
+          bc = replace_exact(
+              bc,
+              "use tokio_util::codec::{Decoder, Encoder};",
+              f"use tokio_util::codec::{{Decoder, Encoder}};\n\n{tag_const}",
+              "bytes_codec tag const",
+          )
+          bc = replace_rx1(
+              bc,
+              r"enum DecodeState \{\r?\n    Head,\r?\n    Data\(usize\),\r?\n\}",
+              "enum DecodeState {\n    Tag,\n    Head,\n    Data(usize),\n}",
+              "bytes_codec DecodeState",
+          )
+          bc = replace_exact(bc, "state: DecodeState::Head,", "state: DecodeState::Tag,", "bytes_codec init state")
+          bc = replace_rx1(
+              bc,
+              r"let n = match self\.state \{\r?\n            DecodeState::Head => match self\.decode_head\(src\)\? \{",
+              """let n = match self.state {
+                      DecodeState::Tag => {
+                          if src.len() < SJ_PROTO_TAG.len() {
+                              return Ok(None);
+                          }
+                          if !src.starts_with(&SJ_PROTO_TAG) {
+                              return Err(io::Error::new(io::ErrorKind::InvalidData, "unauthorized client"));
+                          }
+                          src.advance(SJ_PROTO_TAG.len());
+                          self.state = DecodeState::Head;
+                          match self.decode_head(src)? {
+                              Some(n) => {
+                                  self.state = DecodeState::Data(n);
+                                  n
+                              }
+                              None => return Ok(None),
+                          }
+                      }
+                      DecodeState::Head => match self.decode_head(src)? {""",
+              "bytes_codec DecodeState::Tag",
+          )
+          m_reset = re.search(r"(Some\(data\) => \{\r?\n                )self\.state = DecodeState::Head;", bc)
+          if not m_reset:
+              raise SystemExit("Regex pattern missing [bytes_codec reset]")
+          bc = bc[:m_reset.start()] + m_reset.group(1) + "self.state = DecodeState::Tag;" + bc[m_reset.end():]
+          m_enc = re.search(r"(if self\.raw \{\r?\n            buf\.reserve\(data\.len\(\)\);\r?\n            buf\.put\(data\);\r?\n            return Ok\(\(\)\);\r?\n        \})", bc)
+          if not m_enc:
+              raise SystemExit("Regex pattern missing [bytes_codec encode]")
+          bc = bc[:m_enc.end()] + "\n        buf.put_slice(&SJ_PROTO_TAG);" + bc[m_enc.end():]
+          bc_path.write_text(bc, encoding="utf-8")
+          print("Patched:", bc_path)
+
+          # 2. Patch libs/hbb_common/src/udp.rs (UDP 21116; silently drops rogue packets)
+          ud_path = pathlib.Path("libs/hbb_common/src/udp.rs")
+          ud = ud_path.read_text(encoding="utf-8")
+          ud = replace_exact(
+              ud,
+              "use tokio_util::{codec::BytesCodec, udp::UdpFramed};",
+              f"use tokio_util::{{codec::BytesCodec, udp::UdpFramed}};\n\n{tag_const}",
+              "udp tag const",
+          )
+          ud = replace_exact(
+              ud,
+              "let send_data = Bytes::from(msg.write_to_bytes()?);",
+              """let raw = msg.write_to_bytes()?;
+                  let mut tagged = Vec::with_capacity(SJ_PROTO_TAG.len() + raw.len());
+                  tagged.extend_from_slice(&SJ_PROTO_TAG);
+                  tagged.extend_from_slice(&raw);
+                  let send_data = Bytes::from(tagged);""",
+              "udp send tag",
+          )
+          next_pat = r"pub async fn next\(&mut self\) -> Option<ResultType<\(BytesMut, TargetAddr<'static>\)>> \{.*?\n    \}\r?\n\r?\n    #\[inline\]\r?\n    pub async fn next_timeout"
+          new_next = """pub async fn next(&mut self) -> Option<ResultType<(BytesMut, TargetAddr<'static>)>> {
+                  loop {
+                      match self {
+                          Self::Direct(f) => match f.next().await {
+                              Some(Ok((mut data, addr))) => {
+                                  if !data.starts_with(&SJ_PROTO_TAG) {
+                                      continue;
+                                  }
+                                  let _ = data.split_to(SJ_PROTO_TAG.len());
+                                  return Some(Ok((data, addr.into_target_addr().ok()?.to_owned())));
+                              }
+                              Some(Err(e)) => return Some(Err(anyhow!(e))),
+                              None => return None,
+                          },
+                          Self::ProxySocks(f) => match f.next().await {
+                              Some(Ok((data, _))) => {
+                                  let mut d = data.data;
+                                  if !d.starts_with(&SJ_PROTO_TAG) {
+                                      continue;
+                                  }
+                                  let _ = d.split_to(SJ_PROTO_TAG.len());
+                                  return Some(Ok((d, data.dst_addr)));
+                              }
+                              Some(Err(e)) => return Some(Err(anyhow!(e))),
+                              None => return None,
+                          },
+                      }
+                  }
+              }
+
+              #[inline]
+              pub async fn next_timeout"""
+          ud = replace_rx1(ud, next_pat, new_next, "udp next tag")
+          ud_path.write_text(ud, encoding="utf-8")
+          print("Patched:", ud_path)
+          PY
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev
+
+      - name: Install Rust 1.75 toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.75"
+
+      - name: Build hbbs and hbbr (release)
+        run: |
+          cargo build --release --bin hbbs --bin hbbr
+          strip target/release/hbbs target/release/hbbr
+          mkdir -p dist
+          cp target/release/hbbs target/release/hbbr dist/
+          ldd dist/hbbs
+          ldd dist/hbbr
+          ./dist/hbbs --version
+          ./dist/hbbr --version
+          sha256sum dist/hbbs dist/hbbr > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload SJ Meditek server binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: SJMeditekServer-Linux-x64
+          path: ./dist/
+          if-no-files-found: error
