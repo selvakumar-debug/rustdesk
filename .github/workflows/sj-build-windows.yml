@@ -55,10 +55,14 @@ jobs:
         shell: pwsh
         env:
           SJ_APP_NAME: ${{ inputs.app_name }}
+          SJ_EXE_NAME: ${{ inputs.exe_filename }}
           SJ_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
           SJ_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+          SJ_PROTO_KEY: ${{ secrets.SJ_PROTO_KEY }}
         run: |
           $ErrorActionPreference = "Stop"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $copySym = [char]0x00A9
 
           if ([string]::IsNullOrWhiteSpace($env:SJ_SERVER)) {
             $env:SJ_SERVER = "remote.sjmeditek.com"
@@ -66,11 +70,40 @@ jobs:
           if ($env:SJ_APP_NAME -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$') {
             throw "app_name '$($env:SJ_APP_NAME)' is invalid! RustDesk installer only allows letters, numbers, hyphens (-), and underscores (_). No spaces!"
           }
+          if ([string]::IsNullOrWhiteSpace($env:SJ_EXE_NAME)) {
+            $env:SJ_EXE_NAME = "SJMeditekSupport.exe"
+          }
           if ([string]::IsNullOrWhiteSpace($env:SJ_PUB_KEY)) {
             throw "Missing GitHub Secret: RS_PUB_KEY. Add it in Settings -> Secrets and variables -> Actions."
           }
+          if ($env:SJ_PROTO_KEY -notmatch '^[0-9a-fA-F]{16}$') {
+            throw "Missing or invalid GitHub Secret: SJ_PROTO_KEY (must be exactly 16 hex chars). Add it in Settings -> Secrets and variables -> Actions."
+          }
+          $tagBytes = for ($i = 0; $i -lt 16; $i += 2) { "0x" + $env:SJ_PROTO_KEY.Substring($i, 2).ToLowerInvariant() }
+          $tagConst = "const SJ_PROTO_TAG: [u8; 8] = [" + ($tagBytes -join ", ") + "];"
 
-          # 1. Replace icons from sj-branding/
+          function Update-FileChecked([string]$path, [scriptblock]$transform) {
+            if (-not (Test-Path $path)) { throw "Required file not found: $path" }
+            $full = (Resolve-Path $path).Path
+            $orig = [System.IO.File]::ReadAllText($full, $utf8NoBom)
+            $next = & $transform $orig
+            if ($null -eq $next) { throw "Transform returned null for $path" }
+            [System.IO.File]::WriteAllText($full, $next, $utf8NoBom)
+            Write-Host "Patched: $path"
+          }
+
+          function Replace-Exact([string]$text, [string]$old, [string]$new, [string]$label) {
+            if (-not $text.Contains($old)) { throw "Exact pattern missing [$label]" }
+            return $text.Replace($old, $new)
+          }
+
+          function Replace-Regex1([string]$text, [string]$pattern, [string]$replacement, [string]$label) {
+            $rx = [regex]::new($pattern)
+            if (-not $rx.IsMatch($text)) { throw "Regex pattern missing [$label]" }
+            return $rx.Replace($text, $replacement, 1)
+          }
+
+          # 1. Replace desktop, tray, and Flutter in-app icons from sj-branding/
           if (Test-Path "sj-branding/icon.ico") {
             Copy-Item -Force "sj-branding/icon.ico" "flutter/windows/runner/resources/app_icon.ico"
             Copy-Item -Force "sj-branding/icon.ico" "res/icon.ico"
@@ -83,86 +116,283 @@ jobs:
               Copy-Item -Force "sj-branding/$png" "res/$png"
             }
           }
+          if (-not (Test-Path "sj-branding/icon.png")) {
+            throw "sj-branding/icon.png not found! Needed for in-app logo and banners."
+          }
+          New-Item -ItemType Directory -Force "flutter/assets" | Out-Null
+          Copy-Item -Force "sj-branding/icon.png" "flutter/assets/icon.png"
+
+          # Clean fallback SVG (replaces RustDesk blue swirl)
+          $sjSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#131c26" stroke="#52e3b4" stroke-width="3"/><text x="32" y="42" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="28" font-weight="700" fill="#52e3b4">SJ</text></svg>'
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "flutter/assets").Path "icon.svg"), $sjSvg, $utf8NoBom)
+
+          # Generate crisp 372x112 SJ Meditek sidebar banners using Windows PowerShell 5.1 System.Drawing
+          if ((Test-Path "sj-branding/logo_dark.png") -and (Test-Path "sj-branding/logo_light.png")) {
+            Copy-Item -Force "sj-branding/logo_dark.png" "flutter/assets/logo_dark.png"
+            Copy-Item -Force "sj-branding/logo_light.png" "flutter/assets/logo_light.png"
+          } else {
+            $genScript = Join-Path $env:RUNNER_TEMP "gen_sj_logos.ps1"
+            $iconFull = (Resolve-Path "sj-branding/icon.png").Path
+            $assetsFull = (Resolve-Path "flutter/assets").Path
+            $psBody = @"
+          Add-Type -AssemblyName System.Drawing
+          `$srcImg = [System.Drawing.Image]::FromFile('$($iconFull.Replace("'", "''"))')
+          function New-SjBanner([string]`$outPath, [bool]`$dark) {
+            `$w = 372; `$h = 112
+            `$bmp = New-Object System.Drawing.Bitmap(`$w, `$h, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            `$g = [System.Drawing.Graphics]::FromImage(`$bmp)
+            `$g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            `$g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+            `$g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            `$g.Clear([System.Drawing.Color]::Transparent)
+            `$bx = 4; `$by = 12; `$bs = 88; `$r = 18
+            `$path = New-Object System.Drawing.Drawing2D.GraphicsPath
+            `$path.AddArc(`$bx, `$by, `$r*2, `$r*2, 180, 90)
+            `$path.AddArc(`$bx+`$bs-`$r*2, `$by, `$r*2, `$r*2, 270, 90)
+            `$path.AddArc(`$bx+`$bs-`$r*2, `$by+`$bs-`$r*2, `$r*2, `$r*2, 0, 90)
+            `$path.AddArc(`$bx, `$by+`$bs-`$r*2, `$r*2, `$r*2, 90, 90)
+            `$path.CloseFigure()
+            `$badgeBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+            `$g.FillPath(`$badgeBrush, `$path)
+            `$borderCol = if (`$dark) { [System.Drawing.Color]::FromArgb(130, 82, 227, 180) } else { [System.Drawing.Color]::FromArgb(65, 11, 17, 23) }
+            `$borderPen = New-Object System.Drawing.Pen(`$borderCol, 2)
+            `$g.DrawPath(`$borderPen, `$path)
+            `$g.DrawImage(`$srcImg, (`$bx + 5), (`$by + 5), (`$bs - 10), (`$bs - 10))
+            `$titleCol = if (`$dark) { [System.Drawing.Color]::FromArgb(255, 230, 237, 243) } else { [System.Drawing.Color]::FromArgb(255, 11, 17, 23) }
+            `$subCol = if (`$dark) { [System.Drawing.Color]::FromArgb(255, 82, 227, 180) } else { [System.Drawing.Color]::FromArgb(255, 10, 148, 113) }
+            `$fTitle = New-Object System.Drawing.Font("Segoe UI", 40, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+            `$fSub = New-Object System.Drawing.Font("Segoe UI", 21, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+            `$bTitle = New-Object System.Drawing.SolidBrush(`$titleCol)
+            `$bSub = New-Object System.Drawing.SolidBrush(`$subCol)
+            `$g.DrawString("SJ MEDITEK", `$fTitle, `$bTitle, 104, 15)
+            `$g.DrawString("REMOTE SUPPORT", `$fSub, `$bSub, 106, 64)
+            `$bmp.Save(`$outPath, [System.Drawing.Imaging.ImageFormat]::Png)
+            `$bTitle.Dispose(); `$bSub.Dispose(); `$fTitle.Dispose(); `$fSub.Dispose()
+            `$badgeBrush.Dispose(); `$borderPen.Dispose(); `$path.Dispose(); `$g.Dispose(); `$bmp.Dispose()
+          }
+          New-SjBanner '$($assetsFull.Replace("'", "''"))\logo_dark.png' `$true
+          New-SjBanner '$($assetsFull.Replace("'", "''"))\logo_light.png' `$false
+          `$srcImg.Dispose()
+          "@
+            [System.IO.File]::WriteAllText($genScript, $psBody, $utf8NoBom)
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $genScript
+            if ($LASTEXITCODE -ne 0) { throw "Failed generating SJ Meditek banner PNGs" }
+          }
+          Copy-Item -Force "flutter/assets/logo_dark.png" "flutter/assets/logo.png"
+          foreach ($req in @("flutter/assets/icon.png", "flutter/assets/logo_dark.png", "flutter/assets/logo_light.png", "flutter/assets/logo.png")) {
+            if (-not (Test-Path $req)) { throw "Missing generated asset: $req" }
+          }
 
           # 2. Patch APP_NAME, RENDEZVOUS_SERVERS, and RS_PUB_KEY in libs/hbb_common/src/config.rs
-          $cfgPath = "libs/hbb_common/src/config.rs"
-          if (-not (Test-Path $cfgPath)) {
-            throw "$cfgPath not found! Check submodules checkout."
+          Update-FileChecked "libs/hbb_common/src/config.rs" {
+            param($cfg)
+            $cfg = Replace-Exact $cfg 'RwLock::new("RustDesk".to_owned())' "RwLock::new(`"$($env:SJ_APP_NAME)`".to_owned())" "config.rs APP_NAME"
+            $cfg = Replace-Exact $cfg 'pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];' "pub const RENDEZVOUS_SERVERS: &[&str] = &[`"$($env:SJ_SERVER)`"];" "config.rs RENDEZVOUS_SERVERS"
+            $cfg = Replace-Regex1 $cfg 'pub const RS_PUB_KEY: &str = "[^"]+";' "pub const RS_PUB_KEY: &str = `"$($env:SJ_PUB_KEY)`";" "config.rs RS_PUB_KEY"
+            return $cfg
           }
-          $cfg = [System.IO.File]::ReadAllText((Resolve-Path $cfgPath))
-
-          $oldApp = 'RwLock::new("RustDesk".to_owned())'
-          if (-not $cfg.Contains($oldApp)) { throw "APP_NAME line not found in $cfgPath" }
-          $cfg = $cfg.Replace($oldApp, "RwLock::new(`"$($env:SJ_APP_NAME)`".to_owned())")
-
-          $oldSrv = 'pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];'
-          if (-not $cfg.Contains($oldSrv)) { throw "RENDEZVOUS_SERVERS line not found in $cfgPath" }
-          $cfg = $cfg.Replace($oldSrv, "pub const RENDEZVOUS_SERVERS: &[&str] = &[`"$($env:SJ_SERVER)`"];")
-
-          $keyPattern = 'pub const RS_PUB_KEY: &str = "[^"]+";'
-          if ($cfg -notmatch $keyPattern) { throw "RS_PUB_KEY line not found in $cfgPath" }
-          $cfg = [regex]::Replace($cfg, $keyPattern, "pub const RS_PUB_KEY: &str = `"$($env:SJ_PUB_KEY)`";")
-
-          [System.IO.File]::WriteAllText((Resolve-Path $cfgPath), $cfg, [System.Text.UTF8Encoding]::new($false))
 
           # 3. Patch Windows EXE metadata in Runner.rc
-          $rcPath = "flutter/windows/runner/Runner.rc"
-          if (Test-Path $rcPath) {
-            $rc = [System.IO.File]::ReadAllText((Resolve-Path $rcPath))
-            $rc = $rc.Replace('"Purslane Tech Pte. Ltd."', '"SJ Meditek"')
-            $rc = $rc.Replace('"RustDesk Remote Desktop"', '"SJ Meditek Remote Support"')
-            $rc = $rc.Replace('"ProductName", "RustDesk"', "`"ProductName`", `"$($env:SJ_APP_NAME)`"")
-            $rc = $rc.Replace('Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved.', 'Copyright © 2026 SJ Meditek. All rights reserved.')
-            [System.IO.File]::WriteAllText((Resolve-Path $rcPath), $rc, [System.Text.UTF8Encoding]::new($false))
+          Update-FileChecked "flutter/windows/runner/Runner.rc" {
+            param($rc)
+            $rc = Replace-Exact $rc '"Purslane Tech Pte. Ltd."' '"SJ Meditek"' "Runner.rc CompanyName"
+            $rc = Replace-Exact $rc '"RustDesk Remote Desktop"' '"SJ Meditek Remote Support"' "Runner.rc FileDescription"
+            $rc = Replace-Exact $rc '"ProductName", "RustDesk"' "`"ProductName`", `"$($env:SJ_APP_NAME)`"" "Runner.rc ProductName"
+            $rc = Replace-Exact $rc '"InternalName", "rustdesk"' "`"InternalName`", `"$($env:SJ_APP_NAME)`"" "Runner.rc InternalName"
+            $rc = Replace-Exact $rc '"OriginalFilename", "rustdesk.exe"' "`"OriginalFilename`", `"$($env:SJ_EXE_NAME)`"" "Runner.rc OriginalFilename"
+            $rc = Replace-Regex1 $rc 'Copyright [^\r\n"]*Purslane Tech Pte\. Ltd\. All rights reserved\.' "Copyright $copySym 2026 SJ Meditek. All rights reserved." "Runner.rc LegalCopyright"
+            return $rc
           }
 
-          # 4. Fix portable installer bug in src/platform/windows.rs
-          #    install_me() calls copy_exe_cmd() (NOT rename_exe_cmd()), which copies rustdesk.exe without creating {app_name}.exe!
-          #    Patch BOTH copy_exe_cmd() (for fresh installs) and rename_exe_cmd() (for updates).
-          $winPath = "src/platform/windows.rs"
-          if (-not (Test-Path $winPath)) { throw "$winPath not found!" }
-          $win = [System.IO.File]::ReadAllText((Resolve-Path $winPath))
+          # 4. Patch outer portable packer metadata in libs/portable/Cargo.toml
+          Update-FileChecked "libs/portable/Cargo.toml" {
+            param($toml)
+            $toml = Replace-Exact $toml 'description = "RustDesk Remote Desktop"' 'description = "SJ Meditek Remote Support"' "Cargo.toml description"
+            $toml = Replace-Regex1 $toml 'LegalCopyright = "[^"]*"' "LegalCopyright = `"Copyright $copySym 2026 SJ Meditek. All rights reserved.`"" "Cargo.toml LegalCopyright"
+            $toml = Replace-Exact $toml 'ProductName = "RustDesk"' 'ProductName = "SJ Meditek Support"' "Cargo.toml ProductName"
+            $toml = Replace-Exact $toml 'OriginalFilename = "rustdesk.exe"' "OriginalFilename = `"$($env:SJ_EXE_NAME)`"" "Cargo.toml OriginalFilename"
+            $toml = Replace-Exact $toml 'FileDescription = "RustDesk Remote Desktop"' 'FileDescription = "SJ Meditek Remote Support"' "Cargo.toml FileDescription"
+            return $toml
+          }
 
-          $copyPattern = '(?s)pub fn copy_exe_cmd\(src_exe: &str, exe: &str, path: &str\) -> ResultType<String> \{.*?\n\}'
-          if ($win -notmatch $copyPattern) { throw "copy_exe_cmd function not found in $winPath" }
-          $newCopyFn = @(
-            'pub fn copy_exe_cmd(src_exe: &str, exe: &str, path: &str) -> ResultType<String> {'
-            '    let main_exe = copy_raw_cmd(src_exe, exe, path)?;'
-            '    Ok(format!('
-            '        "'
-            '        {main_exe}'
-            '        if exist \"{path}\\rustdesk.exe\" copy /Y \"{path}\\rustdesk.exe\" \"{exe}\"'
-            '        copy /Y \"{ORIGIN_PROCESS_EXE}\" \"{path}\\{broker_exe}\"'
-            '        ",'
-            '        ORIGIN_PROCESS_EXE = win_topmost_window::ORIGIN_PROCESS_EXE,'
-            '        broker_exe = win_topmost_window::INJECTED_PROCESS_EXE,'
-            '    ))'
-            '}'
-          ) -join "`n"
-          $win = [regex]::Replace($win, $copyPattern, $newCopyFn, 1)
+          # 5. Lock built-in client options in src/common.rs (hide Powered by RustDesk, hide server settings, hide unused WS toggle)
+          Update-FileChecked "src/common.rs" {
+            param($rs)
+            $oldFn = "pub fn get_builtin_option(key: &str) -> String {`n    config::BUILTIN_SETTINGS"
+            $oldFnCr = "pub fn get_builtin_option(key: &str) -> String {`r`n    config::BUILTIN_SETTINGS"
+            $inject = "pub fn get_builtin_option(key: &str) -> String {`n    match key {`n        `"hide-powered-by-me`" | `"hide-server-settings`" | `"hide-websocket-settings`" => return `"Y`".to_owned(),`n        _ => {}`n    }`n    config::BUILTIN_SETTINGS"
+            if ($rs.Contains($oldFn)) { return $rs.Replace($oldFn, $inject) }
+            if ($rs.Contains($oldFnCr)) { return $rs.Replace($oldFnCr, ($inject -replace "`n", "`r`n")) }
+            throw "get_builtin_option not found in src/common.rs"
+          }
 
-          $winPattern = '(?s)pub fn rename_exe_cmd\(src_exe: &str, path: &str\) -> ResultType<String> \{.*?\n\}'
-          if ($win -notmatch $winPattern) { throw "rename_exe_cmd function not found in $winPath" }
-          $newFn = @(
-            'pub fn rename_exe_cmd(src_exe: &str, path: &str) -> ResultType<String> {'
-            '    let src_exe_filename = PathBuf::from(src_exe)'
-            '        .file_name()'
-            '        .ok_or(anyhow!("Can''t get file name of {src_exe}"))?'
-            '        .to_string_lossy()'
-            '        .to_string();'
-            '    let app_name = crate::get_app_name();'
-            '    Ok(format!('
-            '        "'
-            '        if exist \"{path}\\rustdesk.exe\" copy /Y \"{path}\\rustdesk.exe\" \"{path}\\{app_name}.exe\"'
-            '        if /I not \"{src_exe_filename}\"==\"{app_name}.exe\" if exist \"{path}\\{src_exe_filename}\" move /Y \"{path}\\{src_exe_filename}\" \"{path}\\{app_name}.exe\"'
-            '        ",'
-            '    ))'
-            '}'
-          ) -join "`n"
-          $win = [regex]::Replace($win, $winPattern, $newFn, 1)
-          [System.IO.File]::WriteAllText((Resolve-Path $winPath), $win, [System.Text.UTF8Encoding]::new($false))
+          # 6. Fix portable installer bug in src/platform/windows.rs (patch BOTH copy_exe_cmd and rename_exe_cmd)
+          Update-FileChecked "src/platform/windows.rs" {
+            param($win)
+            $copyPattern = '(?s)pub fn copy_exe_cmd\(src_exe: &str, exe: &str, path: &str\) -> ResultType<String> \{.*?\n\}'
+            $newCopyFn = @(
+              'pub fn copy_exe_cmd(src_exe: &str, exe: &str, path: &str) -> ResultType<String> {'
+              '    let main_exe = copy_raw_cmd(src_exe, exe, path)?;'
+              '    Ok(format!('
+              '        "'
+              '        {main_exe}'
+              '        if exist \"{path}\\rustdesk.exe\" copy /Y \"{path}\\rustdesk.exe\" \"{exe}\"'
+              '        copy /Y \"{ORIGIN_PROCESS_EXE}\" \"{path}\\{broker_exe}\"'
+              '        ",'
+              '        ORIGIN_PROCESS_EXE = win_topmost_window::ORIGIN_PROCESS_EXE,'
+              '        broker_exe = win_topmost_window::INJECTED_PROCESS_EXE,'
+              '    ))'
+              '}'
+            ) -join "`n"
+            $win = Replace-Regex1 $win $copyPattern $newCopyFn "windows.rs copy_exe_cmd"
 
-          Write-Host "Branding applied: $($env:SJ_APP_NAME) -> $($env:SJ_SERVER)"
+            $renPattern = '(?s)pub fn rename_exe_cmd\(src_exe: &str, path: &str\) -> ResultType<String> \{.*?\n\}'
+            $newRenFn = @(
+              'pub fn rename_exe_cmd(src_exe: &str, path: &str) -> ResultType<String> {'
+              '    let src_exe_filename = PathBuf::from(src_exe)'
+              '        .file_name()'
+              '        .ok_or(anyhow!("Can''t get file name of {src_exe}"))?'
+              '        .to_string_lossy()'
+              '        .to_string();'
+              '    let app_name = crate::get_app_name();'
+              '    Ok(format!('
+              '        "'
+              '        if exist \"{path}\\rustdesk.exe\" copy /Y \"{path}\\rustdesk.exe\" \"{path}\\{app_name}.exe\"'
+              '        if /I not \"{src_exe_filename}\"==\"{app_name}.exe\" if exist \"{path}\\{src_exe_filename}\" move /Y \"{path}\\{src_exe_filename}\" \"{path}\\{app_name}.exe\"'
+              '        ",'
+              '    ))'
+              '}'
+            ) -join "`n"
+            $win = Replace-Regex1 $win $renPattern $newRenFn "windows.rs rename_exe_cmd"
+            return $win
+          }
+
+          # 7. Rebrand Flutter theme to SJ Meditek Dark + Mint (#0b1117 / #131c26 / #52e3b4), default dark mode, hide Powered by RustDesk
+          Update-FileChecked "flutter/lib/common.dart" {
+            param($c)
+            $c = Replace-Exact $c 'static const Color accent = Color(0xFF0071FF);' 'static const Color accent = Color(0xFF52E3B4);' "common.dart accent"
+            $c = Replace-Exact $c 'static const Color accent50 = Color(0x770071FF);' 'static const Color accent50 = Color(0x7752E3B4);' "common.dart accent50"
+            $c = Replace-Exact $c 'static const Color accent80 = Color(0xAA0071FF);' 'static const Color accent80 = Color(0xAA52E3B4);' "common.dart accent80"
+            $c = Replace-Exact $c 'static const Color canvasColor = Color(0xFF212121);' 'static const Color canvasColor = Color(0xFF0B1117);' "common.dart canvasColor"
+            $c = Replace-Exact $c 'static const Color idColor = Color(0xFF00B6F0);' 'static const Color idColor = Color(0xFF52E3B4);' "common.dart idColor"
+            $c = Replace-Exact $c 'static const Color button = Color(0xFF2C8CFF);' 'static const Color button = Color(0xFF52E3B4);' "common.dart button"
+            $c = Replace-Exact $c 'labelLarge: TextStyle(fontSize: 16.0, color: MyTheme.accent80)),' 'labelLarge: TextStyle(fontSize: 16.0, color: Color(0xFF0A9471))),' "common.dart light labelLarge"
+            $c = Replace-Exact $c "    elevatedButtonTheme: ElevatedButtonThemeData(`n      style: ElevatedButton.styleFrom(`n        backgroundColor: MyTheme.accent,`n        shape: RoundedRectangleBorder(" "    elevatedButtonTheme: ElevatedButtonThemeData(`n      style: ElevatedButton.styleFrom(`n        backgroundColor: MyTheme.accent,`n        foregroundColor: const Color(0xFF062118),`n        shape: RoundedRectangleBorder(" "common.dart light elevatedButton"
+            $c = Replace-Exact $c 'primary: Colors.blue, secondary: accent, background: grayBg),' 'primary: accent, secondary: accent, background: grayBg),' "common.dart light colorScheme"
+            $c = Replace-Exact $c 'scaffoldBackgroundColor: Color(0xFF18191E),' 'scaffoldBackgroundColor: Color(0xFF0B1117),' "common.dart dark scaffold"
+            $c = Replace-Exact $c 'dialogBackgroundColor: Color(0xFF18191E),' 'dialogBackgroundColor: Color(0xFF131C26),' "common.dart dark dialogBg"
+            $c = $c.Replace('Color(0xFF24252B)', 'Color(0xFF131C26)')
+            $c = Replace-Exact $c 'MaterialStatePropertyAll(Color(0xFF121212)))),' 'MaterialStatePropertyAll(Color(0xFF0B1117)))),' "common.dart dark menuBar"
+            $c = Replace-Exact $c "        backgroundColor: MyTheme.accent,`n        foregroundColor: Colors.white," "        backgroundColor: MyTheme.accent,`n        foregroundColor: const Color(0xFF062118)," "common.dart dark elevatedButton"
+            $c = Replace-Exact $c 'primary: Colors.blue,' 'primary: accent,' "common.dart dark colorScheme primary"
+            $c = Replace-Exact $c 'border: Color(0xFF555555),' 'border: Color(0xFF233142),' "common.dart dark border"
+            $c = Replace-Exact $c 'highlight: Color(0xFF3F3F3F),' 'highlight: Color(0xFF1A2838),' "common.dart dark highlight"
+            $c = Replace-Exact $c 'return themeModeFromString(bind.mainGetLocalOption(key: kCommConfKeyTheme));' "final v = bind.mainGetLocalOption(key: kCommConfKeyTheme);`n    if (v.isEmpty || v == 'system') return ThemeMode.dark;`n    return themeModeFromString(v);" "common.dart default dark theme"
+            $c = Replace-Exact $c 'return Color(0xFF2C8CFF);' 'return Color(0xFF0E8F6B);' "common.dart msgboxColor"
+            $c = Replace-Regex1 $c '(?s)Widget loadPowered\(BuildContext context\) \{.*?\n\}' "Widget loadPowered(BuildContext context) {`n  return const SizedBox.shrink();`n}" "common.dart loadPowered"
+            return $c
+          }
+
+          # 8. Rebrand desktop_home_page.dart (wider sidebar for SJ banner, emerald card gradient, adaptive icon contrast)
+          Update-FileChecked "flutter/lib/desktop/pages/desktop_home_page.dart" {
+            param($hp)
+            $hp = Replace-Exact $hp 'const borderColor = Color(0xFF2F65BA);' 'const borderColor = Color(0xFF52E3B4);' "home borderColor"
+            $hp = Replace-Exact $hp 'width: isIncomingOnly ? 280.0 : 200.0,' 'width: isIncomingOnly ? 280.0 : 224.0,' "home sidebar width"
+            $hp = $hp.Replace('Color(0xFFDDDDDD)', 'textColor?.withOpacity(0.55)')
+            $hp = Replace-Exact $hp 'Color.fromARGB(255, 226, 66, 188),' 'Color(0xFF0E4D3E),' "home card grad 1"
+            $hp = Replace-Exact $hp 'Color.fromARGB(255, 244, 114, 124),' 'Color(0xFF132A38),' "home card grad 2"
+            return $hp
+          }
+
+          # 9. Rebrand connection_page.dart (remove 'For faster connection, please set up your own server' + rustdesk.com/pricing)
+          Update-FileChecked "flutter/lib/desktop/pages/connection_page.dart" {
+            param($cp)
+            $cp = Replace-Exact $cp 'const url = "https://rustdesk.com/pricing";' 'const url = "https://get.sjmeditek.com";' "connection_page url"
+            $cp = Replace-Regex1 $cp '(?s)    setupServerWidget\(\) => .*?\n        \);' '    setupServerWidget() => const SizedBox.shrink();' "connection_page setupServerWidget"
+            $cp = Replace-Exact $cp 'Color.fromARGB(255, 50, 190, 166)' 'Color(0xFF52E3B4)' "connection_page ready dot"
+            $cp = Replace-Exact $cp ": translate('Ready')," ": (bind.isIncomingOnly() ? translate('Ready') : 'Ready  \u2022  SJ Meditek Secure Relay')," "connection_page Ready text"
+            return $cp
+          }
+
+          # 10. Rebrand tabbar_widget.dart (titlebar brand text + SJ Meditek dark palette)
+          Update-FileChecked "flutter/lib/desktop/widgets/tabbar_widget.dart" {
+            param($tb)
+            $tb = Replace-Exact $tb 'this.showTitle = false,' 'this.showTitle = true,' "tabbar showTitle"
+            $tb = Replace-Exact $tb '"RustDesk",' '"SJ Meditek",' "tabbar title"
+            $tb = Replace-Exact $tb 'unSelectedTabIconColor: Color.fromARGB(255, 30, 65, 98),' 'unSelectedTabIconColor: Color(0xFF3E6375),' "tabbar unselected icon"
+            $tb = Replace-Exact $tb 'dividerColor: Color.fromARGB(255, 64, 64, 64),' 'dividerColor: Color(0xFF233142),' "tabbar divider"
+            $tb = Replace-Exact $tb "      hoverColor: Colors.black26,`n      closeHoverColor: Colors.black,`n      selectedTabBackgroundColor: Colors.black26);" "      hoverColor: Color(0xFF1A2838),`n      closeHoverColor: Color(0xFF0B1117),`n      selectedTabBackgroundColor: Color(0xFF131C26));" "tabbar dark colors"
+            return $tb
+          }
+
+          # 11. Rebrand Settings -> About card (keep AGPL-3.0 open-source license notice compliant)
+          Update-FileChecked "flutter/lib/desktop/pages/desktop_setting_page.dart" {
+            param($sp)
+            $sp = Replace-Exact $sp "title: translate('About RustDesk')," "title: 'About SJ Meditek Support'," "setting About title"
+            $sp = Replace-Exact $sp 'https://rustdesk.com/privacy.html' 'https://get.sjmeditek.com' "setting privacy url"
+            $sp = Replace-Exact $sp 'https://rustdesk.com' 'https://get.sjmeditek.com' "setting website url"
+            $sp = Replace-Exact $sp 'Color(0xFF2c8cff)' 'Color(0xFF0E4D3E)' "setting About card color"
+            $sp = Replace-Regex1 $sp "'Copyright [^\r\n']*Purslane Tech Pte\. Ltd\.\\n\`$license'," "'SJ Meditek Remote Support\nBuilt on open-source RustDesk (AGPL-3.0) - Copyright $copySym `${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n`$license'," "setting About copyright"
+            return $sp
+          }
+
+          # 12. Option 2 Hard Protocol Lock (requires matching SJ_PROTO_KEY on custom hbbs/hbbr)
+          #     Blocks vanilla RustDesk clients on TCP 21115/21116/21117/21118 and UDP 21116.
+          Update-FileChecked "libs/hbb_common/src/bytes_codec.rs" {
+            param($bc)
+            $bc = Replace-Exact $bc 'use tokio_util::codec::{Decoder, Encoder};' "use tokio_util::codec::{Decoder, Encoder};`n`n$tagConst" "bytes_codec tag const"
+            $bc = Replace-Regex1 $bc '(?s)enum DecodeState \{\r?\n    Head,\r?\n    Data\(usize\),\r?\n\}' "enum DecodeState {`n    Tag,`n    Head,`n    Data(usize),`n}" "bytes_codec DecodeState"
+            $bc = Replace-Exact $bc 'state: DecodeState::Head,' 'state: DecodeState::Tag,' "bytes_codec initial state"
+            $bc = Replace-Regex1 $bc '(?s)let n = match self\.state \{\r?\n            DecodeState::Head => match self\.decode_head\(src\)\? \{' "let n = match self.state {`n            DecodeState::Tag => {`n                if src.len() < SJ_PROTO_TAG.len() {`n                    return Ok(None);`n                }`n                if !src.starts_with(&SJ_PROTO_TAG) {`n                    return Err(io::Error::new(io::ErrorKind::InvalidData, `"unauthorized client`"));`n                }`n                src.advance(SJ_PROTO_TAG.len());`n                self.state = DecodeState::Head;`n                match self.decode_head(src)? {`n                    Some(n) => {`n                        self.state = DecodeState::Data(n);`n                        n`n                    }`n                    None => return Ok(None),`n                }`n            }`n            DecodeState::Head => match self.decode_head(src)? {" "bytes_codec DecodeState::Tag arm"
+            $bc = Replace-Regex1 $bc '(?s)(Some\(data\) => \{\r?\n                )self\.state = DecodeState::Head;' '${1}self.state = DecodeState::Tag;' "bytes_codec reset to Tag"
+            $bc = Replace-Regex1 $bc '(?s)(if self\.raw \{\r?\n            buf\.reserve\(data\.len\(\)\);\r?\n            buf\.put\(data\);\r?\n            return Ok\(\(\)\);\r?\n        \})' "`${1}`n        buf.put_slice(&SJ_PROTO_TAG);" "bytes_codec encode tag"
+            return $bc
+          }
+
+          Update-FileChecked "libs/hbb_common/src/udp.rs" {
+            param($ud)
+            $ud = Replace-Exact $ud 'use tokio_util::{codec::BytesCodec, udp::UdpFramed};' "use tokio_util::{codec::BytesCodec, udp::UdpFramed};`n`n$tagConst" "udp tag const"
+            $ud = Replace-Exact $ud 'let send_data = Bytes::from(msg.write_to_bytes()?);' "let raw = msg.write_to_bytes()?;`n        let mut tagged = Vec::with_capacity(SJ_PROTO_TAG.len() + raw.len());`n        tagged.extend_from_slice(&SJ_PROTO_TAG);`n        tagged.extend_from_slice(&raw);`n        let send_data = Bytes::from(tagged);" "udp send tag"
+            $nextPattern = '(?s)pub async fn next\(&mut self\) -> Option<ResultType<\(BytesMut, TargetAddr<''static>\)>> \{.*?\n    \}\r?\n\r?\n    #\[inline\]\r?\n    pub async fn next_timeout'
+            $newNext = @(
+              'pub async fn next(&mut self) -> Option<ResultType<(BytesMut, TargetAddr<''static>)>> {'
+              '        loop {'
+              '            match self {'
+              '                Self::Direct(f) => match f.next().await {'
+              '                    Some(Ok((mut data, addr))) => {'
+              '                        if !data.starts_with(&SJ_PROTO_TAG) {'
+              '                            continue;'
+              '                        }'
+              '                        let _ = data.split_to(SJ_PROTO_TAG.len());'
+              '                        return Some(Ok((data, addr.into_target_addr().ok()?.to_owned())));'
+              '                    }'
+              '                    Some(Err(e)) => return Some(Err(anyhow!(e))),'
+              '                    None => return None,'
+              '                },'
+              '                Self::ProxySocks(f) => match f.next().await {'
+              '                    Some(Ok((data, _))) => {'
+              '                        let mut d = data.data;'
+              '                        if !d.starts_with(&SJ_PROTO_TAG) {'
+              '                            continue;'
+              '                        }'
+              '                        let _ = d.split_to(SJ_PROTO_TAG.len());'
+              '                        return Some(Ok((d, data.dst_addr)));'
+              '                    }'
+              '                    Some(Err(e)) => return Some(Err(anyhow!(e))),'
+              '                    None => return None,'
+              '                },'
+              '            }'
+              '        }'
+              '    }'
+              ''
+              '    #[inline]'
+              '    pub async fn next_timeout'
+            ) -join "`n"
+            $ud = Replace-Regex1 $ud $nextPattern $newNext "udp next tag"
+            return $ud
+          }
+
+          Write-Host "Full SJ Meditek rebrand + Option 2 protocol lock applied: $($env:SJ_APP_NAME) ($($env:SJ_EXE_NAME)) -> $($env:SJ_SERVER)"
 
       - name: Restore bridge files
         uses: actions/download-artifact@v4
